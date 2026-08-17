@@ -1,0 +1,12 @@
+# 生成的大件产物(可由脚本复现,不入库)
+data/
+labels/
+*.pth
+*.onnx
+__pycache__/
+*.pyc
+# ACS 编译产物
+firmware_trial_fomo/**/Debug/
+firmware_trial_fomo/**/*.elf
+firmware_trial_fomo/**/*.o
+# 保留:*.py 脚本、FOMO方案.md、model.c(可部署)、firmware_trial_fomo 源码

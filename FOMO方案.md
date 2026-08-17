@@ -1,0 +1,67 @@
+# FOMO 网格检测方案(Round 3 · 另起炉灶)
+
+> 目标:摆脱"整图分类 + 色块出框"的间接路线,用 **FOMO**(Faster Objects More Objects)让 PPU **一次前向直接给出锥桶定位**。全部自包含在 `PPU_cone/fomo/`,不动现有可用方案。
+
+## 1. 思路:为什么 FOMO
+- 逐飞 PPU 例程是**整图分类**,做不了定位;Round1-2 的"色块出框 + PPU 分类校验"能用但依赖色块召回。
+- 报告里的 **FOMO**:轻量骨干输出 **n×n×c 空间热力图**,每格判"这里有没有锥桶中心"——**无 anchor / 无 NMS / 无边界框回归**,内存极小,天然多目标。
+- **关键**:FOMO ≈ 把已验证 TinyMobileCNN 的**头从 8×8 核(坍成 1×1)换成 1×1 核(保留 8×8 网格)**。同算子集,`onnx2c` 已核实完全支持 → 低风险复用已验证管线,却拿到真定位。
+
+## 2. 模型(`fomo_model.py`)
+- 骨干 = Round-2 分类骨干:4×[Conv3×3+ReLU6+MaxPool],128→8×8×64。
+- 头 = `Conv2d(64, 3, kernel_size=1)` → 输出 **1×3×8×8**(每格 3 类分数:0=bg 1=cone 2=other)。
+- 每格约 **16px**;整帧 160×120 缩到 128×128 喂入 → 网格覆盖全画面。
+
+## 3. 迁移 + 冻结 + 正则(参数冻结落地)
+- `pretrain_cls.py`:用 Round-2 分类裁剪(`../traffic_img`)预训练骨干 → `cls_backbone.pth`(自包含,不改 `model_train/`)。
+- `fomo_train.py` 两段训练:
+  1. **加载骨干、冻结**,只训 1×1 网格头(迁移学习/参数冻结);
+  2. **解冻骨干 + 低 LR 微调**(把分类特征适配到检测——真正有用的"深层微调";注:CV 的 backward-transfer 是持续学习度量,此处不适用)。
+- 正则:**类别加权**(bg/cone/other = 0.5/5/5,cone/other 格稀疏)+ **label smoothing 0.05** + **weight decay 1e-4** + 训练时光度增强。
+
+## 4. 数据
+- `fomo_synth.py`:真实红跑道场景(`../work/backgrounds`)+ 随机贴 0–4 个锥桶抠图(色相 red→orange、旋转缩放)+ 偶尔一个"其他/人" → **记录中心 → 8×8 网格标签**。全帧合成(区别于分类的紧裁剪)。产出 `data/{train,val}/f_*.png + .npy`。
+- `annotate_grid.py`:**Tkinter 点选工具**,逐张真实图点锥桶中心 → `labels/*.json`(原图坐标)→ 训练时映射成网格标签并入 train。**手标可续标、可先标一批**。
+
+## 5. 导出 + 部署
+- `fomo_train.py` → `fomo.onnx`(opset13,1×3×8×8)。
+- `fomo_quantize.py` → INT8 `model_int8_act_int8_w.onnx`(uint8 输入)。
+- `onnx2c ... > model.c`(输出 1×3×8×8)。
+- **板端 `firmware_trial_fomo/`**(独立副本):
+  - `inter_core_comm`:`model_results` 改 3×8×8=192;喂图改**整帧 resize 到 128**。
+  - `Ppu_Main`:`model_output[192]`,一次前向出网格。
+  - `fomo_detect.c`:解码网格 → cone 通道过阈值/argmax → 相邻 cone 格聚类 → 中心像素坐标(格≈16px)→ 填 `cone_list`。**本路径内替代 `cone_detect`+`cone_verify`**。
+
+## 6. 结果(合成数据打底 · 已跑通全链)
+- **数据**:`fomo_synth.py` 生成 1700 train + 300 val 全帧样本(每帧 0–4 锥桶,含"其他/人"),真实手标暂未并入。
+- **训练**(两段):
+  - 阶段①冻结骨干训头:cone-格 recall 0.55 → 0.70。
+  - 阶段②解冻微调:cone-格 recall → **0.78**,precision ≈ **0.24**。
+- **导出**:`fomo.onnx` → INT8 → `onnx2c` → `model.c`(188.8 KB;输出张量 `x_data_dim` = `[1,3,8,8]` 已核验;`N=192`)。
+- **⚠️ 诚实说明(重要)**:当前 model **仅用合成数据**训练,是"链路打通 + 结构验证"的 proof-of-concept。**precision 偏低(~0.24)**——根因是类别加权(cone/other=5×)为提召回而过度预测,相邻格假阳较多;板端 `fomo_detect` 的**聚类 + `FOMO_CONE_MARGIN` 阈值**能压掉部分相邻假阳,但**要达到可比赛精度,必须**:①用 `annotate_grid.py` 手标真实红跑道图并入训练;②据真实分布重调类别权重 / 调大 `FOMO_CONE_MARGIN`;③上板用 `model_run_time` 核实实时预算。**未经真实数据重训前不保证现场精度。**
+
+## 6b. 固件集成(`firmware_trial_fomo/`,已备稿)
+- PPU 子工程:`inter_core_comm.h` `MODEL_RESULT_SIZE=192`;`Ppu_Main.c` `model_output[192]` + **等 `image_ready` 再前向**握手;`model.c` 已换成 FOMO grid 版(N=192)。
+- 主工程:`inter_core_comm.h` `MODEL_RESULT_SIZE=192`;新增 `fomo_detect.c/.h`(整帧最近邻 resize→128 喂图、等结果、每格 argmax、4 邻接聚类出锥桶中心、映射回原帧像素、填 `cone_list`);`Cpu0_Main.c` 加 `fomo_detect_init()`(启 PPU)+ 主循环 `fomo_detect()`(保留 `cone_detect_process` 只取 `white_cover` 白纸信号)。
+- **你的动作**:在 ACS 重编 PPU 子工程 + 主工程,上板实测。
+
+## 7. FOMO vs 色块+分类(定性)
+| 维度 | 色块+PPU分类(Round1-2) | FOMO 网格(Round3) |
+|---|---|---|
+| 定位 | 色块出框(依赖色块召回) | NN 直接出网格中心,不依赖色块 |
+| 推理 | 每候选框一次(N 次/帧) | **一次/帧** |
+| 多目标 | 靠色块分框 | 天然多格 |
+| 误检 | NN 逐框鉴别 | NN 每格鉴别(红跑道格判 bg) |
+| 定位精度 | 色块框级 | 16px 网格(不够可上 8px/16×16) |
+| 依赖 | 色块阈值 + NN | 仅 NN(+整帧预处理) |
+
+## 8. 使用(TC4D7 环境,`PPU_cone/fomo/`)
+```bash
+python pretrain_cls.py     # 预训练骨干 → cls_backbone.pth
+python fomo_synth.py       # 合成全帧数据 + 网格标签 → data/
+python annotate_grid.py    # (可选,需GUI)手标真实图锥桶中心 → labels/
+python fomo_train.py       # 迁移+冻结+两段训练 → fomo.onnx
+python fomo_quantize.py    # INT8 → model_int8_act_int8_w.onnx
+..\model_train\onnx2c-accelerated_v1_0_7\onnx2c.exe .\model_int8_act_int8_w.onnx --arcppu256 --memconfig=105 -punionize > model.c
+```
+之后把 `model.c` + `firmware_trial_fomo/` 的固件改动上板(你重编 PPU + 实测)。
