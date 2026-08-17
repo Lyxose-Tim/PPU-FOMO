@@ -24,24 +24,47 @@ norm = transforms.Normalize(MEAN, STD)
 photo = transforms.ColorJitter(0.2, 0.2, 0.2, 0.05)
 
 
+REAL_REPEAT = 6                                          # 真实手标过采样倍数(修 synth 主导的域差)
+REAL_VAL_EVERY = 5                                       # 每 5 张真实图留 1 张做 real-val(不参与训练)
+
+
+def _real_grid(j):
+    """读一张真实标注 json → (图路径, 8×8 网格)。找不到图返回 None。"""
+    d = json.load(open(j)); img = None
+    for ext in (".bmp", ".png", ".jpg", ".jpeg"):
+        q = REAL / (j.stem + ext)
+        if q.exists(): img = q; break
+    if img is None: return None
+    g = np.zeros((GRID, GRID), np.int8)
+    for (x, y) in d["centers"]:
+        cx = min(GRID - 1, int(x / d["w"] * GRID)); cy = min(GRID - 1, int(y / d["h"] * GRID))
+        g[cy, cx] = 1                                     # 未点选的远锥桶格 → 保持 0(bg):有意抑制地平线
+    return (str(img), g)
+
+
 class GridDS(Dataset):
+    """split='train' 合成+真实(过采样);'val' 合成 val;'realval' 留出的真实图。"""
     def __init__(self, split, train=True):
-        self.items = []
+        self.items = []; self.train = train
+        if split == "realval":                               # 留出真实图(仅测量真实性能)
+            for k, j in enumerate(sorted(LAB.glob("*.json"))):
+                if k % REAL_VAL_EVERY: continue
+                it = _real_grid(j)
+                if it: self.items.append(it)
+            print(f"  realval: 真实留出 {len(self.items)}")
+            return
         for npy in sorted((DATA / split).glob("*.npy")):
             self.items.append((str(npy.with_suffix(".png")), str(npy)))
-        if split == "train":                                 # 真实手标并入 train
-            for j in sorted(LAB.glob("*.json")):
-                d = json.load(open(j)); img = None
-                for ext in (".bmp", ".png", ".jpg", ".jpeg"):
-                    q = REAL / (j.stem + ext)
-                    if q.exists(): img = q; break
-                if img is None: continue
-                g = np.zeros((GRID, GRID), np.int8)
-                for (x, y) in d["centers"]:
-                    cx = min(GRID - 1, int(x / d["w"] * GRID)); cy = min(GRID - 1, int(y / d["h"] * GRID))
-                    g[cy, cx] = 1
-                self.items.append((str(img), g))
-        self.train = train
+        n_syn = len(self.items); n_real = 0
+        if split == "train":                                 # 真实手标并入 train(过采样,跳过留出的)
+            for k, j in enumerate(sorted(LAB.glob("*.json"))):
+                if k % REAL_VAL_EVERY == 0: continue
+                it = _real_grid(j)
+                if it is None: continue
+                for _ in range(REAL_REPEAT):                 # 过采样,让真实红跑道外观真正参与
+                    self.items.append(it)
+                n_real += 1
+            print(f"  train: 合成 {n_syn} + 真实 {n_real}×{REAL_REPEAT}={n_real*REAL_REPEAT} = {len(self.items)}")
 
     def __len__(self): return len(self.items)
 
@@ -76,7 +99,8 @@ def run(model, dl, opt, crit, train):
 if __name__ == "__main__":
     tr = DataLoader(GridDS("train", True), batch_size=64, shuffle=True, num_workers=2)
     va = DataLoader(GridDS("val", False), batch_size=64, num_workers=2)
-    print(f"train {len(tr.dataset)}  val {len(va.dataset)}")
+    rv = DataLoader(GridDS("realval", False), batch_size=32, num_workers=0)   # 真实留出集
+    print(f"train {len(tr.dataset)}  synval {len(va.dataset)}  realval {len(rv.dataset)}")
 
     model = FomoModel(NUM_CLASSES).to(DEVICE)
     bp = HERE / "cls_backbone.pth"
@@ -85,7 +109,7 @@ if __name__ == "__main__":
     else:
         print("[!] 无 cls_backbone.pth → 骨干随机初始化(建议先跑 pretrain_cls.py)")
 
-    w = torch.tensor([0.5, 5.0, 5.0]).to(DEVICE)             # bg/cone/other 加权(cone/other 稀疏)
+    w = torch.tensor([1.0, 3.5, 3.5]).to(DEVICE)             # bg/cone/other 加权(平衡召回/精度;0.5/5/5 过度预测,2.5 又欠召回)
     crit = nn.CrossEntropyLoss(weight=w, label_smoothing=0.05)
 
     print("--- stage1:冻结骨干,训网格头 ---")
@@ -93,14 +117,18 @@ if __name__ == "__main__":
     opt = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=2e-3, weight_decay=1e-4)
     for ep in range(40):
         l, r, p = run(model, tr, opt, crit, True); _, vr, vp = run(model, va, None, crit, False)
-        if (ep + 1) % 5 == 0: print(f"[s1 {ep+1}/40] tr_loss {l:.3f} | val cone recall {vr:.2f} prec {vp:.2f}")
+        if (ep + 1) % 5 == 0:
+            _, rr, rp = run(model, rv, None, crit, False)
+            print(f"[s1 {ep+1}/40] tr_loss {l:.3f} | syn R {vr:.2f} P {vp:.2f} | REAL R {rr:.2f} P {rp:.2f}")
 
     print("--- stage2:解冻骨干,低 LR 微调 ---")
     model.freeze_backbone(False)
     opt = optim.Adam(model.parameters(), lr=2e-4, weight_decay=1e-4)
-    for ep in range(20):
+    for ep in range(40):
         l, r, p = run(model, tr, opt, crit, True); _, vr, vp = run(model, va, None, crit, False)
-        if (ep + 1) % 5 == 0: print(f"[s2 {ep+1}/20] tr_loss {l:.3f} | val cone recall {vr:.2f} prec {vp:.2f}")
+        if (ep + 1) % 5 == 0:
+            _, rr, rp = run(model, rv, None, crit, False)
+            print(f"[s2 {ep+1}/40] tr_loss {l:.3f} | syn R {vr:.2f} P {vp:.2f} | REAL R {rr:.2f} P {rp:.2f}")
 
     model.eval()
     dummy = torch.randn(1, 3, IMG, IMG).to(DEVICE)
