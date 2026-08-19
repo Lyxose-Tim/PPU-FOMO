@@ -1,6 +1,6 @@
 """
 fomo_quantize.py  —  自包含 INT8 静态量化(改自 stock quantize_model.py)。
-输入 fomo.onnx(1×3×8×8 输出),校准图用 data/train 的整帧;把归一化折进输入、接受原始 uint8。
+输入 fomo.onnx(1×4×8×8 输出),校准图用 ../Dataset 的实车整帧;把归一化折进输入、接受原始 uint8。
 产出 model_int8_act_int8_w.onnx,供 onnx2c 编成 model.c。用法(TC4D7,fomo/ 下): python fomo_quantize.py
 """
 import os, sys, random
@@ -16,7 +16,7 @@ import onnxruntime as ort
 MODEL_INPUT = "fomo.onnx"
 MODEL_PRE = "_fomo_pre.onnx"; MODEL_TEMP = "_fomo_qdq.onnx"
 MODEL_OUTPUT = "model_int8_act_int8_w.onnx"
-CALIB_DIR = "data/train"                 # 整帧校准图
+CALIB_DIR = "../Dataset"                 # 实车整帧校准图(弃用合成 data/train)
 IMG = 128
 MEAN = [0.485, 0.456, 0.406]; STD = [0.229, 0.224, 0.225]
 NUM_CALIB = 20
@@ -31,7 +31,8 @@ class Reader(CalibrationDataReader):
                              T.Normalize(mean=[_ms]*3, std=[_ss]*3)])
         exts = {".jpg", ".png", ".bmp", ".jpeg"}
         allimg = []
-        for r, _, fs in os.walk(CALIB_DIR):
+        for r, ds, fs in os.walk(CALIB_DIR):
+            ds[:] = [d for d in ds if d != "_rejected"]      # 跳过 w 键剔除的无效图
             for f in fs:
                 if os.path.splitext(f)[1].lower() in exts: allimg.append(os.path.join(r, f))
         if not allimg: sys.exit(f"no calib images in {CALIB_DIR}")

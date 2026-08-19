@@ -7,7 +7,7 @@ fomo_model.py  —  Round3 FOMO 共享模型定义。
 """
 import torch.nn as nn
 
-NUM_CLASSES = 3          # 0=background 1=cone 2=other(与分类一致)
+NUM_CLASSES = 4          # 0=background 1=cone 2=guide(引导员标识) 3=other
 GRID = 8                 # 128/16 = 8;每格约 16px
 
 
