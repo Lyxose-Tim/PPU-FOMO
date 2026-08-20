@@ -22,7 +22,9 @@ HERE = Path(__file__).parent
 LAB = HERE / "labels"; REAL = HERE.parent / "Dataset"
 MEAN = [0.485, 0.456, 0.406]; STD = [0.229, 0.224, 0.225]
 norm = transforms.Normalize(MEAN, STD)
-photo = transforms.ColorJitter(0.2, 0.2, 0.2, 0.05)
+# 相机 AE 现场可调(P32.6/P32.7 键调基准),亮度会漂;加大光度增广让模型对曝光鲁棒。
+# brightness/contrast 拉到 ±0.5/0.4(原 0.2),覆盖现场 AE 常用区间;数据也应跨曝光补采。
+photo = transforms.ColorJitter(0.5, 0.4, 0.3, 0.05)
 
 VAL_EVERY = 5            # 每 5 张真实图留 1 张做验证(不参与训练)
 CLS_CONE = 1; CLS_GUIDE = 2      # 与固件 fomo_detect 解码通道一致
